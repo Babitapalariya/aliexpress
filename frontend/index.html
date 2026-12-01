@@ -1538,6 +1538,7 @@ async function syncProductPrice(productId){
         <button type="button" class="btn btn-xs btn-primary" onclick="syncInventoryFromModal()"><i class="ti ti-refresh"></i> Pull live stock from AliExpress</button>
         <button type="button" class="btn btn-xs" onclick="repairImportedOptions(this)">Repair option groups</button>
         <button type="button" class="btn btn-xs" onclick="restoreMissingVariants(this)">Add missing variants</button>
+        <button type="button" class="btn btn-xs" title="Preview and remove variants no longer returned by AliExpress" onclick="syncImportedVariants(this)"><i class="ti ti-refresh"></i> Sync variants</button>
         <button type="button" class="btn btn-xs" onclick="openSupplierLinkRepair('products', ${productId})">Repair supplier links</button>
       </div>
       <div style="padding:8px 12px;font-size:11px;color:var(--t3);border-top:1px solid var(--border-2)">
@@ -1664,6 +1665,34 @@ async function restoreMissingVariants(btn) {
   } finally {
     btn.disabled = false;
   }
+}
+
+async function syncImportedVariants(btn) {
+  const productId = document.getElementById("m-dbid").value;
+  if (!productId) return;
+  if (document.querySelector('#m-variants-wrap input[data-dirty="true"]')) {
+    showToast("Save your variant edits before syncing variants", "err"); return;
+  }
+  btn.disabled = true;
+  const request = async payload => {
+    const response = await fetch(`${API}/dashboard/products/${productId}/sync-variants`, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "Variant sync failed");
+    return data;
+  };
+  try {
+    showToast("Comparing AliExpress and Shopify variants...", "loading", true);
+    const plan = await request({});
+    if (!plan.remove.length) {
+      showToast(plan.protected.length ? "Unmatched variants are locked; unlock them before removal." : "No unmatched variants to remove.", "info"); return;
+    }
+    showToast(`Found ${plan.remove.length} unmatched variants`, "info");
+    if (!confirm(`Remove these ${plan.remove.length} variants from Shopify?\n\n${plan.remove.map(v => v.label + ' (SKU ' + v.sku_id + ')').join('\n')}\n\n${plan.matched} matching and ${plan.protected.length} locked unmatched variants will be kept. This cannot be undone.`)) return;
+    const result = await request({apply: true, token: plan.token});
+    showToast(result.message, "ok");
+  } catch (e) { showToast(e.message, "err"); }
+  finally { await loadVariantsForModal(productId); btn.disabled = false; }
 }
 
 async function deleteImportedVariant(variantId) {

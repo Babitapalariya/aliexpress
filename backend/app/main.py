@@ -1633,6 +1633,29 @@ def restore_imported_missing_variants(product_id: int, db: Session = Depends(get
     return result
 
 
+@app.post("/dashboard/products/{product_id}/sync-variants")
+def sync_imported_variants(product_id: int, payload: dict, db: Session = Depends(get_db)):
+    product = db.query(ImportedProduct).filter(ImportedProduct.id == product_id).first()
+    if not product or not product.shopify_product_id:
+        raise HTTPException(404, "Imported Shopify product not found")
+    snapshot = (product.aliexpress_id, product.shopify_product_id)
+    latest = get_product(product.aliexpress_id, db)
+    if str(latest.get("product_id")) != str(product.aliexpress_id) or not isinstance(latest.get("skus"), list):
+        raise HTTPException(409, "AliExpress response could not be verified; no variants removed")
+    db.rollback()
+    product = db.query(ImportedProduct).filter(ImportedProduct.id == product_id).with_for_update().first()
+    if not product or (product.aliexpress_id, product.shopify_product_id) != snapshot:
+        raise HTTPException(409, "Product mapping changed; reopen the editor")
+    from .variant_cleanup import sync_variant_cleanup
+    result = sync_variant_cleanup(product.shopify_product_id, latest["skus"],
+                                  apply=payload.get("apply") is True, token=payload.get("token"))
+    if payload.get("apply") is True:
+        product.skus = latest["skus"]
+        product.sku_count = len(latest["skus"])
+        db.commit()
+    return result
+
+
 @app.post("/mappings/{mapping_id}/update-price")
 def update_mapping_price(mapping_id: int, payload: dict, db: Session = Depends(get_db)):
     mapping = db.query(ProductMapping).filter(ProductMapping.id == mapping_id).first()
