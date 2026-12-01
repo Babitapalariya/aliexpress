@@ -77,7 +77,8 @@ def verify_flagged_shopify_links(rows):
         elif cached:
             node = cached[1]
             if node is None:
-                row.update(shopify_link_status="missing", shopify_url=None)
+                # Retain the stored-ID link for the user to verify in Shopify.
+                row.update(shopify_link_status="missing")
             else:
                 supplier = (node.get("supplier") or {}).get("value")
                 row["shopify_supplier_id"] = supplier

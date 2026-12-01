@@ -17,17 +17,20 @@ function load(name, context) {
   const context = vm.createContext({API: '/api', document: {getElementById: () => wrap},
     fetch: async () => ({ok: true, json: async () => ({count: 2, products: [
       {id: 1, aliexpress_id: '111', replacement_aliexpress_id: '100', is_still_dead: true,
-       shopify_product_id: '999', shopify_url: null, shopify_link_status: 'missing'},
+       shopify_product_id: '999', shopify_url: 'https://test.myshopify.com/admin/products/999', shopify_link_status: 'missing'},
       {id: 2, aliexpress_id: '222', replacement_aliexpress_id: '200', is_still_dead: false,
        shopify_product_id: '888', shopify_url: 'https://test.myshopify.com/admin/products/888', shopify_link_status: 'verified'}
     ]})})});
-  for (const name of ['escapeHtml', 'shopifyLinkSummary', 'canDeleteDeadListing', 'deadListingDeleteControls', 'deadListingDeleteToolbar', 'loadDeadListings']) load(name, context);
+  for (const name of ['escapeHtml', 'deadListingRemapButton', 'shopifyLinkSummary', 'canDeleteDeadListing', 'deadListingDeleteControls', 'deadListingDeleteToolbar', 'loadDeadListings']) load(name, context);
   await context.loadDeadListings();
   assert.match(wrap.innerHTML, /1 product need remapping/);
   assert.match(wrap.innerHTML, /1 product already remapped/);
   assert.match(wrap.innerHTML, /Product not found in the connected Shopify store/);
   assert.match(wrap.innerHTML, /999/);
-  assert.doesNotMatch(wrap.innerHTML, /href="[^"]*999/);
+  assert.match(wrap.innerHTML, /href="[^"]*999/);
+  assert.doesNotMatch(wrap.innerHTML, /onclick="openRemapModal\(1,/);
+  assert.equal(context.deadListingRemapButton({shopify_link_status: "missing"}, "mapping"), "");
+  assert.match(context.deadListingRemapButton({id: 3, aliexpress_id: "333", shopify_link_status: "verified"}, "mapping"), /openMappingRemapModal/);
   assert.match(wrap.innerHTML, /href="https:\/\/test.myshopify.com\/admin\/products\/888"/);
   assert(!html.includes('https://admin.shopify.com/products/'));
   assert.match(wrap.innerHTML, /Delete local listing/);

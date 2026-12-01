@@ -24,12 +24,12 @@ class ShopifyLinkTests(unittest.TestCase):
         for store in ("", "example.org", "x.myshopify.com.evil.com", "x/admin"):
             self.assertIsNone(links.shopify_product_url("123", store))
 
-    def test_missing_product_hides_link_without_rewriting_ids(self):
+    def test_missing_product_keeps_verification_link_without_rewriting_ids(self):
         rows = [dict(id=7, shopify_product_id="123", aliexpress_id="456")]
         with patch("app.shopify._graphql", return_value={"nodes": [None]}):
             links.verify_flagged_shopify_links(rows)
         self.assertEqual(rows[0]["shopify_link_status"], "missing")
-        self.assertIsNone(rows[0]["shopify_url"])
+        self.assertEqual(rows[0]["shopify_url"], "https://test-store.myshopify.com/admin/products/123")
         self.assertEqual((rows[0]["id"], rows[0]["shopify_product_id"], rows[0]["aliexpress_id"]), (7, "123", "456"))
 
     def test_valid_mapping_gets_link_and_missing_title(self):

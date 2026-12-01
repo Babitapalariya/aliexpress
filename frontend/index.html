@@ -2697,10 +2697,16 @@ async function pushInventoryToShopify() {
     }
   }
 
+  function deadListingRemapButton(product, source) {
+    if (product.shopify_link_status === "missing") return "";
+    const handler = source === "mapping" ? "openMappingRemapModal" : "openRemapModal";
+    return `<button class="btn btn-danger btn-xs" style="white-space:nowrap" onclick="${handler}(${product.id}, '${product.aliexpress_id}')"><i class="ti ti-arrows-exchange"></i> Remap Now</button>`;
+  }
+
   function shopifyLinkSummary(product) {
     const id = escapeHtml(String(product.shopify_product_id || "Not linked"));
     const messages = {
-      missing: "Product not found in the connected Shopify store. Stored ID retained for review.",
+      missing: "Product not found in the connected Shopify store. Open Shopify to check the stored ID.",
       unlinked: "No valid Shopify product ID is linked.",
       unverified: "Shopify verification is temporarily unavailable.",
       supplier_mismatch: "Shopify supplier ID differs from this record. Review the mapping before syncing."
@@ -2733,7 +2739,7 @@ async function pushInventoryToShopify() {
             ${isRemapped ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;align-items:center;gap:6px"><span class="badge b-green" style="font-size:10px"><i class="ti ti-circle-check"></i> Remapped</span></div><div style="margin-top:6px;display:flex;flex-direction:column;gap:3px"><div style="font-size:11px;color:var(--t3);display:flex;align-items:center;gap:6px"><span style="font-size:10px;color:var(--t3);min-width:60px">Old ID:</span><span style="font-family:var(--mono);color:var(--red);text-decoration:line-through">${oldId}</span><a href="https://www.aliexpress.com/item/${oldId}.html" target="_blank" style="color:var(--t3);font-size:10px"><i class="ti ti-external-link"></i></a></div><div style="font-size:11px;color:var(--t3);display:flex;align-items:center;gap:6px"><span style="font-size:10px;color:var(--t3);min-width:60px">New ID:</span><span style="font-family:var(--mono);color:var(--green);font-weight:700">${currentId}</span><a href="https://www.aliexpress.com/item/${currentId}.html" target="_blank" style="color:var(--green);font-size:10px"><i class="ti ti-external-link"></i></a></div></div><div style="margin-top:4px;font-size:10px;color:var(--t3)"><i class="ti ti-info-circle"></i> Previous ID retained for reference. The current AliExpress listing is not flagged as dead.</div>` : `<div style="margin-top:4px;display:flex;align-items:center;gap:6px"><span class="badge b-red" style="font-size:10px"><i class="ti ti-alert-triangle"></i> Current listing needs remapping</span></div><div style="font-size:11px;color:var(--red);font-family:var(--mono);margin-top:4px">Dead ID: ${currentId}</div>`}
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0;align-items:flex-end">
-            ${isRemapped ? `<div style="display:flex;gap:6px"><a href="https://www.aliexpress.com/item/${currentId}.html" target="_blank"><button class="btn btn-xs btn-success" title="View new listing on AliExpress"><i class="ti ti-external-link"></i> New Listing</button></a>${p.shopify_url ? `<a href="${p.shopify_url}" target="_blank"><button class="btn btn-xs" title="View in Shopify" style="white-space:nowrap"><i class="ti ti-external-link"></i> Shopify</button></a>` : ""}</div><button class="btn btn-xs" style="color:var(--t3);font-size:10px" onclick="clearDeadFlag(${p.id})" title="Remove from dead listings list (product is already fixed)"><i class="ti ti-x"></i> Clear from list</button>` : `<div style="display:flex;gap:6px"><a href="https://www.aliexpress.com/item/${currentId}.html" target="_blank"><button class="btn btn-xs"><i class="ti ti-external-link"></i> AliExpress</button></a>${p.shopify_url ? `<a href="${p.shopify_url}" target="_blank"><button class="btn btn-xs" title="View in Shopify" style="white-space:nowrap"><i class="ti ti-external-link"></i> Shopify</button></a>` : ""}</div><button class="btn btn-danger btn-xs" onclick="openRemapModal(${p.id}, '${currentId}')"><i class="ti ti-arrows-exchange"></i> Remap Now</button>`}
+            ${isRemapped ? `<div style="display:flex;gap:6px"><a href="https://www.aliexpress.com/item/${currentId}.html" target="_blank"><button class="btn btn-xs btn-success" title="View new listing on AliExpress"><i class="ti ti-external-link"></i> New Listing</button></a>${p.shopify_url ? `<a href="${p.shopify_url}" target="_blank"><button class="btn btn-xs" title="View in Shopify" style="white-space:nowrap"><i class="ti ti-external-link"></i> Shopify</button></a>` : ""}</div><button class="btn btn-xs" style="color:var(--t3);font-size:10px" onclick="clearDeadFlag(${p.id})" title="Remove from dead listings list (product is already fixed)"><i class="ti ti-x"></i> Clear from list</button>` : `<div style="display:flex;gap:6px"><a href="https://www.aliexpress.com/item/${currentId}.html" target="_blank"><button class="btn btn-xs"><i class="ti ti-external-link"></i> AliExpress</button></a>${p.shopify_url ? `<a href="${p.shopify_url}" target="_blank"><button class="btn btn-xs" title="View in Shopify" style="white-space:nowrap"><i class="ti ti-external-link"></i> Shopify</button></a>` : ""}</div>${deadListingRemapButton(p, "imported")}`}
           </div>
         </div>`;
       };
@@ -2993,7 +2999,7 @@ async function pushInventoryToShopify() {
               <a href="${m.aliexpress_url}" target="_blank"><button class="btn btn-xs"><i class="ti ti-external-link"></i> AliExpress</button></a>
               ${m.shopify_url ? `<a href="${m.shopify_url}" target="_blank"><button class="btn btn-xs"><i class="ti ti-brand-shopify"></i></button></a>` : ""}
             </div>
-            <button class="btn btn-danger btn-xs" onclick="openMappingRemapModal(${m.id}, '${m.aliexpress_id}')"><i class="ti ti-arrows-exchange"></i> Remap Now</button>
+            ${deadListingRemapButton(m, "mapping")}
           </div>
         </div>`).join("");
       wrap.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><span class="badge b-red"><i class="ti ti-alert-triangle"></i> ${d.count} mapping${d.count !== 1 ? "s" : ""} need remapping</span></div>${rows}`;
@@ -3020,7 +3026,7 @@ async function loadDeadMappings() {
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
           <a href="${m.aliexpress_url}" target="_blank"><button class="btn btn-xs" style="white-space:nowrap"><i class="ti ti-external-link"></i> AliExpress</button></a>
           ${m.shopify_url ? `<a href="${m.shopify_url}" target="_blank"><button class="btn btn-xs" title="View in Shopify" style="white-space:nowrap"><i class="ti ti-external-link"></i> Shopify</button></a>` : ""}
-          <button class="btn btn-danger btn-xs" style="white-space:nowrap" onclick="openMappingRemapModal(${m.id}, '${m.aliexpress_id}')"><i class="ti ti-arrows-exchange"></i> Remap Now</button>
+          ${deadListingRemapButton(m, "mapping")}
         </div>
       </div>`).join("");
     wrap.innerHTML = `${deadListingDeleteToolbar("mapping")}<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><span class="badge b-red"><i class="ti ti-alert-triangle"></i> ${d.count} mapping${d.count !== 1 ? "s" : ""} need remapping</span></div>${rows}`;
