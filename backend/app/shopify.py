@@ -1109,6 +1109,44 @@ def _match_supplier_variants(variants, skus, *, prefer_sku_ids=False):
     return {vid: skus[index] for vid, index in matched.items()}
 
 
+def missing_supplier_variant_ids(state, skus, matches):
+    """Only classify known SKU identities missing from a usable supplier snapshot."""
+    from decimal import Decimal, InvalidOperation
+    ids = [str(s.get("sku_id") or "") for s in skus]
+    linked = [str(v.get("ae_sku_id") or "") for v in state.values()]
+    if not ids or "" in ids or len(set(ids)) != len(ids) or len(set(linked)) != len(linked):
+        return set()
+    if not any(sid in ids for sid in linked):
+        return set()  # Could be a remap, wrong product or incomplete response.
+    try:
+        for sku in skus:
+            price = Decimal(str(sku.get("sale_price") or sku.get("price")))
+            stock = Decimal(str(sku.get("stock")))
+            if not price.is_finite() or price < 0 or not stock.is_finite() or stock < 0 or stock != stock.to_integral_value():
+                return set()
+    except (InvalidOperation, ValueError, TypeError):
+        return set()
+    return {vid for vid, row in state.items() if vid not in matches and row.get("ae_sku_id")
+            and str(row["ae_sku_id"]) not in ids}
+
+
+def disable_missing_supplier_variants(product_id, variants, missing, locked):
+    targets = {v["id"]: 0 for v in variants if v["id"] in missing and v["id"] not in locked}
+    for variant in variants:
+        if variant["id"] not in targets:
+            continue
+        # Zero inventory alone does not stop sales when backorders are enabled.
+        if variant.get("inventory_policy") != "deny" or variant.get("inventory_management") != "shopify":
+            response = _shopify_request("PUT", f"{_base()}/variants/{variant['id']}.json",
+                json={"variant": {"id": variant["id"], "inventory_policy": "deny", "inventory_management": "shopify"}},
+                headers=_h(), timeout=20)
+            response.raise_for_status()
+            saved = response.json().get("variant", {})
+            if saved.get("inventory_policy") != "deny" or saved.get("inventory_management") != "shopify":
+                raise HTTPException(502, "Shopify did not confirm disabling backorders for a missing supplier variant")
+    return set_variant_inventory_quantities(product_id, targets) if targets else 0
+
+
 def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_skus: list, *, reset_increases: bool = False, prefer_sku_ids: bool = False) -> str:
     """Sync each unlocked variant from its own supplier price and saved increase."""
     from decimal import Decimal, ROUND_HALF_UP
@@ -1121,8 +1159,9 @@ def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_
         if not variants:
             return "failed"
         matched = _match_supplier_variants(variants, aliexpress_skus, prefer_sku_ids=prefer_sku_ids)
+        supplier_missing = missing_supplier_variant_ids(variants, aliexpress_skus, matched)
         missing = [f"{v['label']} ({vid})" for vid, v in variants.items()
-                   if not v["locks"]["price"] and vid not in matched]
+                   if not v["locks"]["price"] and vid not in matched and vid not in supplier_missing]
         if missing:
             raise HTTPException(409, "Cannot sync prices: missing or ambiguous AliExpress SKU links for "
                                 + ", ".join(missing) + ". Open Edit > Repair supplier links, select the matching options, then retry.")
@@ -1136,6 +1175,8 @@ def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_
 
         updates, unmatched = [], []
         for vid, variant in variants.items():
+            if vid in supplier_missing:
+                continue  # Keep its price/adjustments; inventory sync disables sales.
             sku = matched.get(vid)
             raw = (sku.get("sale_price") or sku.get("price")) if sku else None
             if raw is None:
@@ -1699,6 +1740,11 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
         "sku_link_verified": pricing_state.get(v["id"], {}).get("sku_link_verified", False),
     } for v in shopify_variants}, aliexpress_skus, prefer_sku_ids=prefer_sku_ids)
 
+    supplier_missing = missing_supplier_variant_ids(pricing_state, aliexpress_skus, matches)
+    disabled_count = disable_missing_supplier_variants(
+        shopify_product_id, shopify_variants, supplier_missing, locked_variant_ids)
+    changes = bool(disabled_count)
+
     link_updates = [{"variant_id": vid, "ae_sku_id": str(sku["sku_id"]), "supplier_history": None,
                      "supplier_history_id": pricing_state.get(vid, {}).get("supplier_history_id")}
                     for vid, sku in matches.items() if sku.get("sku_id") is not None
@@ -1717,6 +1763,8 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
             sku = matches.get(vid)
             if vid in locked_variant_ids:
                 reason = "inventory locked"
+            elif vid in supplier_missing:
+                continue  # Already set to zero with backorders disabled above.
             elif sku is None:
                 reason = "no matching supplier SKU"
             elif sku.get("stock") is None:
@@ -1733,14 +1781,16 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
             if reason:
                 skipped.append({"variant_id": vid, "label": label, "reason": reason})
         count = set_variant_inventory_quantities(shopify_product_id, targets) if targets else 0
-        message = f"Updated stock for {count} matching variant(s)."
+        message = f"Updated stock for {count} matching variant(s). Disabled {disabled_count} missing supplier variant(s)."
         if skipped:
             message += " Skipped: " + "; ".join(f"{row['label']} ({row['reason']})" for row in skipped) + "."
         if report is not None:
-            report.update(updated_count=count, skipped_variants=skipped, message=message)
-        return bool(count)
+            report.update(updated_count=count + disabled_count, disabled_count=disabled_count, skipped_variants=skipped, message=message)
+        return bool(count or disabled_count)
 
     for variant in shopify_variants:
+        if variant["id"] in supplier_missing and variant["id"] not in locked_variant_ids:
+            continue
         if variant["id"] in locked_variant_ids:
             skipped_locked += 1
             continue  # manually customized — never touch inventory here
