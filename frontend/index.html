@@ -1230,22 +1230,38 @@ async function syncProductPrice(productId){
     document.getElementById("fetch-count-lbl").textContent=`${ids.length} Product${ids.length!==1?"s":""}`;
     document.getElementById("fetch-status-lbl").textContent="fetching…";
     document.getElementById("pcard-grid").innerHTML=ids.map(id=>skelCard(id)).join("");
-    let ok=0,fail=0;
+    let ok=0,fail=0,review=0;
     let next = 0;
     async function worker() {
       while (next < ids.length) {
         const id = ids[next++];
-        try { fp[id].data = await fetchProductPreview(id); fp[id].status = "ready"; ok++; }
+        try {
+          fp[id].data = await fetchProductPreview(id);
+          if (optionLimitWarning(fp[id].data)) { fp[id].status = "options"; review++; }
+          else { fp[id].status = "ready"; ok++; }
+        }
         catch (e) { fp[id].status = "ferr"; fp[id].err = e.message; fail++; }
         drawCard(id);
       }
     }
     await Promise.all(Array.from({length: Math.min(2, ids.length)}, () => worker()));
     btn.disabled=false;btn.innerHTML=`<i class="ti ti-search"></i> Fetch Products`;
-    document.getElementById("fetch-status-lbl").textContent=`${ok} ready${fail>0?` · ${fail} failed`:""}`;
+    document.getElementById("fetch-status-lbl").textContent=`${ok} ready${review ? ` · ${review} need option adjustment` : ""}${fail>0?` · ${fail} failed`:""}`;
     showToast(`Fetched ${ok} product${ok!==1?"s":""}${fail>0?` · ${fail} failed`:""}`,fail>0?"err":"ok");
   }
   function skelCard(id){return`<div class="pcard" id="fc-${id}"><div class="pc-img"><div class="skel" style="width:100%;height:100%"></div></div><div class="pc-body"><div class="skel" style="height:14px;width:90%;margin-bottom:8px"></div><div class="skel" style="height:14px;width:55%"></div></div><div class="pc-foot"><div class="skel" style="height:36px;border-radius:9px"></div></div></div>`;}
+  function optionLimitWarning(product) {
+    const groups = new Map();
+    for (const sku of product?.skus || []) {
+      for (const option of sku.options || []) {
+        const key = String(option.id || option.name || "");
+        if (key) groups.set(key, option.name || key);
+      }
+    }
+    if (groups.size <= 3) return "";
+    return `This product has ${groups.size} option groups (${[...groups.values()].join(", ")}). Shopify supports a maximum of 3 option groups, not just 3 variants. To import this product, its options must first be combined into 3 groups while preserving every variant. Automatic combining is not available yet.`;
+  }
+
   function drawCard(id){
     const p=fp[id], el=document.getElementById("fc-"+id);
     if(!el) return;
@@ -1254,6 +1270,7 @@ async function syncProductPrice(productId){
     const img=d.main_image?`<img src="${d.main_image}" onerror="this.parentNode.innerHTML='<i class=\\'ti ti-photo\\'></i>'" style="width:100%;height:100%;object-fit:cover;display:block">`:`<i class="ti ti-photo"></i>`;
     const cur=d.currency||"USD", price=d.sale_price||d.original_price||"—";
     const orig=(d.original_price&&d.sale_price&&d.original_price!==d.sale_price)?d.original_price:null;
+    const optionWarning = optionLimitWarning(d);
     let foot="";
     switch(p.status){
       case "ready": foot=`<button class="btn btn-warn" style="width:100%;justify-content:center" onclick="importOne('${id}')"><i class="ti ti-brand-shopify"></i> Import to Shopify</button>`;break;
@@ -1273,10 +1290,13 @@ async function syncProductPrice(productId){
       case "ierr": foot=`<div class="pc-status pcs-err"><i class="ti ti-circle-x"></i> Import failed</div><div style="font-size:10px;color:var(--red);text-align:center;margin-top:4px">${escapeHtml(p.err||"")}</div><button class="btn btn-xs" style="width:100%;justify-content:center;margin-top:8px" onclick="importOne('${id}')"><i class="ti ti-refresh"></i> Retry</button>`;break;
       default: foot=`<button class="btn btn-warn" style="width:100%;justify-content:center" onclick="importOne('${id}')"><i class="ti ti-brand-shopify"></i> Import to Shopify</button>`;
     }
+    if (optionWarning && ["ready", "ierr", "options"].includes(p.status)) foot = `<div role="alert" style="font-size:12px;color:var(--orange);line-height:1.5"><i class="ti ti-alert-triangle"></i> ${escapeHtml(optionWarning)}</div>`;
     el.innerHTML=`<div class="pc-img">${img}</div><div class="pc-body"><div class="pc-title">${d.title||id}</div><div style="display:flex;align-items:baseline;gap:6px;margin-top:4px"><span class="pc-price">${cur} ${price}</span>${orig?`<span class="pc-orig">${orig}</span>`:""}</div><div class="pc-meta">${d.sku_count?`<span class="badge b-indigo" style="font-size:10px">${d.sku_count} variants</span>`:""} ${d.avg_rating?`<span style="color:var(--orange);font-size:12px">★ ${parseFloat(d.avg_rating).toFixed(1)}</span>`:""}</div></div><div class="pc-foot">${foot}</div>`;
   }
   async function importOne(id){
     const p=fp[id]; if(!p || !["ready", "ierr"].includes(p.status)) return;
+    const optionWarning = optionLimitWarning(p.data);
+    if (optionWarning) { showToast(optionWarning, "info"); return; }
     p.status="importing"; drawCard(id);
     try{
       const r=await fetch(`${API}/import/${id}`,{method:"POST"});

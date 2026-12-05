@@ -9,6 +9,20 @@ from test_variant_price_sync import load_main_functions
 
 
 class InventoryEditsTests(TestCase):
+    def test_stock_read_retries_shopify_rate_limit(self):
+        limited = Mock(status_code=429, headers={"Retry-After": "2"})
+        product = Mock(status_code=200, json=lambda: {"product": {"variants": []}})
+        with patch.object(shopify.settings, "SHOPIFY_STORE", "test"), \
+             patch.object(shopify, "_h", return_value={}), \
+             patch.object(shopify, "_throttle"), \
+             patch.object(shopify.time, "sleep") as sleep, \
+             patch.object(shopify.requests, "request", side_effect=[limited, product]) as request:
+            with self.assertRaises(HTTPException) as error:
+                shopify.update_shopify_product_inventory_with_skus("123", [{"stock": 5}], strict=True)
+            self.assertEqual(error.exception.status_code, 409)
+            self.assertEqual(request.call_count, 2)
+            sleep.assert_called_once_with(2.0)
+
     def test_mapping_stock_uses_saved_ids_after_shopify_rename(self):
         product = Mock(json=lambda: {"product": {"variants": [
             {"id": 1, "option1": "B"}, {"id": 2, "option1": "A"}]}})
@@ -18,7 +32,7 @@ class InventoryEditsTests(TestCase):
                 {"sku_id": "a", "label": "A", "stock": 17}]
         with patch.object(shopify.settings, "SHOPIFY_STORE", "test"), \
              patch.object(shopify, "_h", return_value={}), \
-             patch.object(shopify.requests, "get", side_effect=[product, locations]), \
+             patch.object(shopify, "_shopify_request", side_effect=[product, locations]), \
              patch.object(shopify, "get_locked_variant_ids", return_value=set()), \
              patch.object(shopify, "get_variant_sync_state", return_value=state), \
              patch.object(shopify, "bulk_update_variant_prices") as links, \
@@ -65,8 +79,7 @@ class InventoryEditsTests(TestCase):
         metadata.json.return_value = {"metafields": []}
         with patch.object(shopify.settings, "SHOPIFY_STORE", "test"), \
              patch.object(shopify, "_h", return_value={}), \
-             patch.object(shopify.requests, "get", side_effect=[product, locations]), \
-             patch.object(shopify, "_shopify_request", return_value=metadata), \
+             patch.object(shopify, "_shopify_request", side_effect=[product, locations]), \
              patch.object(shopify, "get_locked_variant_ids", return_value=set()), \
              patch.object(shopify, "get_variant_sync_state", return_value={12: {"ae_sku_id": None}}), \
              patch.object(shopify, "set_variant_inventory_quantities") as writer:
@@ -87,7 +100,7 @@ class InventoryEditsTests(TestCase):
         state = {i: {"ae_sku_id": str(i)} for i in range(1, 6)}
         with patch.object(shopify.settings, "SHOPIFY_STORE", "test"), \
              patch.object(shopify, "_h", return_value={}), \
-             patch.object(shopify.requests, "get", side_effect=[product, locations]), \
+             patch.object(shopify, "_shopify_request", side_effect=[product, locations]), \
              patch.object(shopify, "get_locked_variant_ids", return_value={4}), \
              patch.object(shopify, "get_variant_sync_state", return_value=state), \
              patch.object(shopify, "set_variant_inventory_quantities", return_value=2) as writer:

@@ -648,6 +648,9 @@ def _parse_search(raw: dict) -> dict:
 # ─────────────────────────────────────────────
 
 def get_product(product_id: str, db: Session = None, ship_to_country: str = "US") -> dict:
+    product_id = str(product_id).strip()
+    if not product_id or not product_id.isascii() or not product_id.isdigit():
+        raise HTTPException(status_code=400, detail="AliExpress product ID must contain only digits")
     if db is None:
         from .database import SessionLocal
         db = SessionLocal()

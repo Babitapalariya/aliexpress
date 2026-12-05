@@ -528,7 +528,9 @@ def build_supplier_options(skus: list):
         first = skus[0]["options"]
         keys = [str(o["id"]) for o in first]
         names = [o["name"] for o in first]
-        if len(keys) > 3 or len(set(keys)) != len(keys) or len(set(names)) != len(names):
+        if len(keys) > 3:
+            raise HTTPException(400, f"This product has {len(keys)} option groups ({', '.join(names)}). Shopify supports a maximum of 3 option groups. Combine the options into 3 groups while preserving every variant before importing. Automatic combining is not available yet.")
+        if len(set(keys)) != len(keys) or len(set(names)) != len(names):
             raise HTTPException(400, "Supplier options must have up to three distinct names")
         values = []
         for sku in skus:
@@ -1525,7 +1527,7 @@ def increase_shopify_product_price(shopify_product_id: str, increase_by: float) 
 
 #     # ── Locations — filter to ACTIVE only (fixes "location could not be found" errors) ──
 #     try:
-#         loc_res = _shopify_request("GET", f"{_base()}/locations.json", headers=_h(), timeout=15)
+#         loc_res = requests.get(f"{_base()}/locations.json", headers=_h(), timeout=15)
 #         loc_res.raise_for_status()
 #         all_locations = loc_res.json().get("locations", [])
 #     except Exception as e:
@@ -1674,8 +1676,8 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
         return False
 
     try:
-        res = requests.get(
-            f"{_base()}/products/{shopify_product_id}.json",
+        res = _shopify_request(
+            "GET", f"{_base()}/products/{shopify_product_id}.json",
             params={"fields": "id,variants"},
             headers=_h(), timeout=15,
         )
@@ -1688,7 +1690,11 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
     except Exception as e:
         print(f"[Inventory] Fetch error: {e}")
         if strict:
-            raise HTTPException(502, "Could not read Shopify variants for stock sync") from e
+            if isinstance(e, HTTPException):
+                raise
+            response = getattr(e, "response", None)
+            status = f" (Shopify HTTP {response.status_code})" if response is not None else ""
+            raise HTTPException(502, f"Could not read Shopify variants for stock sync{status}") from e
         return False
 
     # ── Skip variants the client has manually locked ──
@@ -1698,7 +1704,7 @@ def update_shopify_product_inventory_with_skus(shopify_product_id: str, aliexpre
 
     # ── Get ALL locations once (cache for this call) ──
     try:
-        loc_res = requests.get(f"{_base()}/locations.json", headers=_h(), timeout=15)
+        loc_res = _shopify_request("GET", f"{_base()}/locations.json", headers=_h(), timeout=15)
         loc_res.raise_for_status()
         locations = loc_res.json().get("locations", [])
     except Exception as e:

@@ -46,7 +46,7 @@ class MissingSupplierStockTests(unittest.TestCase):
     def test_inventory_disables_missing_and_restores_returned_sku(self):
         for skus, expected in [([self.green], [{2: 0}, {1: 6}]), ([self.green, self.orange], [{1: 6, 2: 4}])]:
             responses = [Mock(json=lambda: {"product": {"variants": self.variants}}), Mock(json=lambda: {"locations": [{"id": 99}]})]
-            with patch.object(shopify.requests, "get", side_effect=responses), \
+            with patch.object(shopify, "_shopify_request", side_effect=responses), \
                  patch.object(shopify, "_h", return_value={}), \
                  patch.object(shopify, "get_variant_sync_state", return_value=self.state), \
                  patch.object(shopify, "get_locked_variant_ids", return_value=set()), \
