@@ -529,7 +529,7 @@ def build_supplier_options(skus: list):
         keys = [str(o["id"]) for o in first]
         names = [o["name"] for o in first]
         if len(keys) > 3:
-            raise HTTPException(400, f"This product has {len(keys)} option groups ({', '.join(names)}). Shopify supports a maximum of 3 option groups. Combine the options into 3 groups while preserving every variant before importing. Automatic combining is not available yet.")
+            raise HTTPException(400, f"This product has {len(keys)} option groups ({', '.join(names)}). Shopify supports a maximum of 3 option groups. Combine the options into 3 groups while preserving every variant before importing. Automatic combining is not available yet. Manual import is also possible. Contact us at kabirggod@gmail.com to discuss your product and get help with manual import.")
         if len(set(keys)) != len(keys) or len(set(names)) != len(names):
             raise HTTPException(400, "Supplier options must have up to three distinct names")
         values = []
@@ -551,11 +551,8 @@ def normalize_aliexpress_product(product: dict) -> dict:
     base_price = str(product.get("sale_price") or product.get("original_price") or "0")
     rating = str(product.get("avg_rating") or "").strip()
     product_id = product.get("product_id", "")
-    product_url = product.get("product_url", "")
-    body_html = f"<p>Imported from AliExpress.</p>\n"
-    if rating:
-        body_html += f'<p><strong>⭐ AliExpress Rating: {rating} / 5</strong></p>\n'
-    body_html += f"<p>Product ID: {product_id}</p>\n<p><a href='{product_url}' target='_blank'>View on AliExpress</a></p>"
+    # Leave descriptions blank until supplier descriptions are supported.
+    body_html = ""
     tags = ["aliexpress-import"]
     if rating:
         tags.append(f"rating:{rating}")

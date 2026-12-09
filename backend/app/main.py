@@ -160,6 +160,21 @@ def sync_product_price(product_id: int, db: Session) -> bool:
         print(f"[Sync] Failed to fetch product {product.aliexpress_id}: {e}")
         return False
 
+    # NEW: catch dead listings during normal sync, not just manual scans
+    if is_listing_dead(latest_data):
+        print(f"[Sync] {product.aliexpress_id} appears DEAD (no prices) — marking and zeroing stock")
+        product.is_dead_listing = True
+        db.commit()
+        if product.shopify_product_id:
+            from .shopify import set_product_out_of_stock
+            try:
+                if set_product_out_of_stock(product.shopify_product_id):
+                    product.total_stock = 0
+                    db.commit()
+            except Exception as e:
+                print(f"[Sync] Failed to zero stock for dead listing {product.aliexpress_id}: {e}")
+        return False
+
     new_skus = latest_data.get("skus", [])
     if not new_skus:
         print(f"[Sync] No SKUs for {product.aliexpress_id}")
@@ -174,21 +189,6 @@ def sync_product_price(product_id: int, db: Session) -> bool:
                 sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
                 sku["sale_price"] = str(new_price)
                 sku["price"] = str(new_price)
-
-    # NEW: catch dead listings during normal sync, not just manual scans
-    if is_listing_dead(latest_data):
-        print(f"[Sync] {product.aliexpress_id} appears DEAD (no prices) — marking and zeroing stock")
-        product.is_dead_listing = True
-        db.commit()
-        if product.shopify_product_id:
-            from .shopify import set_product_out_of_stock
-            try:
-                set_product_out_of_stock(product.shopify_product_id)
-                product.total_stock = 0
-                db.commit()
-            except Exception as e:
-                print(f"[Sync] Failed to zero stock for dead listing {product.aliexpress_id}: {e}")
-        return False
 
     new_skus = latest_data.get("skus", [])
     if not new_skus:
@@ -4024,8 +4024,9 @@ def check_listing_status(product_id: int, db: Session = Depends(get_db)):
             for s in (raw.get("skus") or [])
         ],
         "message": (
-            "DEAD listing — AliExpress returned no prices. Inventory has been set to 0 in Shopify "
-            "so it shows as out of stock until you remap it to the new AliExpress ID."
+            ("DEAD listing — AliExpress returned no prices. "
+             + ("Shopify inventory was set to 0." if stock_zeroed else
+                "Shopify stock zeroing was not confirmed; retry stock sync."))
             if dead else
             "Listing is active with valid prices."
         ),
