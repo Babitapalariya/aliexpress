@@ -1275,7 +1275,7 @@ async function syncProductPrice(productId){
     switch(p.status){
       case "ready": foot=`<button class="btn btn-warn" style="width:100%;justify-content:center" onclick="importOne('${id}')"><i class="ti ti-brand-shopify"></i> Import to Shopify</button>`;break;
       case "importing": foot=`<div class="pc-status pcs-loading"><i class="ti ti-loader-2 spin"></i> Importing…</div>`;break;
-      case "ok": foot=`<div class="pc-status pcs-ok"><i class="ti ti-circle-check"></i> Imported!</div>${p.sid?`<a href="${API}/shopify/products/${p.sid}/open" target="_blank" style="font-size:11px;color:var(--blue);display:flex;align-items:center;justify-content:center;gap:4px;text-decoration:none;margin-top:6px">View in Shopify <i class="ti ti-external-link" style="font-size:10px"></i></a>`:""}`;break;
+      case "ok": foot=`<div class="pc-status pcs-ok"><i class="ti ti-circle-check"></i> ${p.alreadyExists ? "Already in Shopify" : "Imported!"}</div>${p.sid?`<a href="${API}/shopify/products/${p.sid}/open" target="_blank" style="font-size:11px;color:var(--blue);display:flex;align-items:center;justify-content:center;gap:4px;text-decoration:none;margin-top:6px">View in Shopify <i class="ti ti-external-link" style="font-size:10px"></i></a>`:""}`;break;
       case "pending":{
         const oos=p.oosSkus||[], oosCount=oos.length;
         const nameList=oos.slice(0,3).map(s=>s.label||s.sku_id||"—");
@@ -1307,18 +1307,18 @@ async function syncProductPrice(productId){
         // evidence that the product existed before the user clicked Import.
         let imported = null;
         const duplicate = typeof res.detail === "string" &&
-          /already imported to Shopify|already exists in Shopify/i.test(res.detail);
+          /already imported to Shopify|already exists in Shopify|already mapped to Shopify product/i.test(res.detail);
         try {
-          const lookup = duplicate ? await fetch(`${API}/dashboard/products/lookup?q=${encodeURIComponent(id)}&source=imported`) : null;
+          const lookup = duplicate ? await fetch(`${API}/dashboard/products/lookup?q=${encodeURIComponent(id)}`) : null;
           if (lookup?.ok) {
             const data = await lookup.json();
-            imported = (data.results || []).find(row => row.source === "imported" &&
+            imported = (data.results || []).find(row => ["imported", "mapping"].includes(row.source) &&
               String(row.aliexpress_id) === String(id) && row.shopify_product_id);
           }
         } catch (_) { /* Keep the original conflict when confirmation fails. */ }
         if (imported) {
-          p.status="ok"; p.sid=imported.shopify_product_id; p.err=null;
-          drawCard(id); showToast("Product is imported and available in Imported Products.", "ok");
+          p.status="ok"; p.alreadyExists=true; p.sid=imported.shopify_product_id; p.err=null;
+          drawCard(id); showToast("Already in Shopify. No duplicate was created.", "info");
           loadStats(); updatePendingBadge(); return;
         }
         p.status="skip";
@@ -1326,6 +1326,13 @@ async function syncProductPrice(productId){
         drawCard(id);showToast(p.err,"info");return;
       }
       if(!r.ok){throw new Error(res.detail||`HTTP ${r.status}`);}
+      if(res.status==="imported" && (res.created === false || res.message === "Linked to existing Shopify product")) {
+        p.alreadyExists=true;
+        p.sid=res?.shopify_product?.id||null;
+        p.status="ok";
+        drawCard(id); showToast("Already in Shopify. No duplicate was created.", "info");
+        loadStats(); updatePendingBadge(); return;
+      }
       if(res.status==="pending"){p.status="pending";p.oosSkus=res.out_of_stock_skus||[];p.err=res.message;drawCard(id);showToast(`${p.oosSkus.length} variant(s) OOS — added to pending queue.`,"info");updatePendingBadge();return;}
       if(res.status==="imported" && res.queued_for_inventory_sync){
         p.sid=res?.shopify_product?.id||null;

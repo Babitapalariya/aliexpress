@@ -1018,6 +1018,8 @@ def import_to_shopify(aliexpress_id: str, db: Session = Depends(get_db)):
         upsert_pending(aliexpress_id, raw_product, stock_info, "pending", db)
         return {
             "status": "imported",
+        "created": created,
+            "created": created,
             "product_id": product.id,
             "out_of_stock_skus": oos,
             "shopify_product": shopify_info,
