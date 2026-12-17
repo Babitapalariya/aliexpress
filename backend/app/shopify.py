@@ -22,6 +22,17 @@ _token_expires_at = 0
 _rate_lock = threading.Lock()
 _last_call_time = 0.0
 MIN_INTERVAL = 0.55  # ~1.8 req/sec, safely under Shopify's 2/sec sustained limit
+_product_price_locks = {}
+_product_price_locks_guard = threading.Lock()
+
+
+def _product_price_lock(product_id):
+    with _product_price_locks_guard:
+        return _product_price_locks.setdefault(str(product_id), threading.RLock())
+
+
+def product_price_lock(product_id):
+    return _product_price_lock(product_id)
 
 
 # ─────────────────────────────────────────────
@@ -624,7 +635,7 @@ def repair_supplier_option_groups(shopify_product_id: str, skus: list) -> dict:
             "updated": len(variants)}
 
 
-def create_shopify_product(product: dict) -> dict:
+def create_shopify_product(product: dict, *, background_tasks=None) -> dict:
     if not settings.SHOPIFY_STORE:
         raise HTTPException(500, "SHOPIFY_STORE missing")
     title = product.get("title") or "AliExpress Product"
@@ -655,8 +666,12 @@ def create_shopify_product(product: dict) -> dict:
 
         # ── Upload per-variant SKU images ──
         if skus and shopify_variants:
-            attached = attach_sku_images_to_product(shopify_product_id, skus, shopify_variants)
-            print(f"[Shopify] Attached {attached}/{len(shopify_variants)} SKU images for product {shopify_product_id}")
+            if background_tasks is not None:
+                background_tasks.add_task(attach_sku_images_to_product,
+                                         shopify_product_id, skus, shopify_variants)
+            else:
+                attached = attach_sku_images_to_product(shopify_product_id, skus, shopify_variants)
+                print(f"[Shopify] Attached {attached}/{len(shopify_variants)} SKU images for product {shopify_product_id}")
 
         return shopify_data
     except HTTPException:
@@ -1146,13 +1161,24 @@ def disable_missing_supplier_variants(product_id, variants, missing, locked):
     return set_variant_inventory_quantities(product_id, targets) if targets else 0
 
 
-def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_skus: list, *, reset_increases: bool = False, prefer_sku_ids: bool = False) -> str:
+def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_skus: list, *, reset_increases: bool = False, prefer_sku_ids: bool = False, product_price_increase=0) -> str:
     """Sync each unlocked variant from its own supplier price and saved increase."""
+    with _product_price_lock(shopify_product_id):
+        return _update_shopify_product_prices_with_skus_locked(
+            shopify_product_id, aliexpress_skus, reset_increases=reset_increases,
+            prefer_sku_ids=prefer_sku_ids, product_price_increase=product_price_increase,
+        )
+
+
+def _update_shopify_product_prices_with_skus_locked(shopify_product_id: str, aliexpress_skus: list, *, reset_increases: bool, prefer_sku_ids: bool, product_price_increase) -> str:
     from decimal import Decimal, ROUND_HALF_UP
     from .price_history import observe_supplier_price
     if not settings.SHOPIFY_STORE or not aliexpress_skus:
         return "failed"
     try:
+        shared_increase = Decimal("0") if reset_increases else Decimal(str(product_price_increase or 0))
+        if not shared_increase.is_finite():
+            raise ValueError("Invalid product price adjustment")
         # Fresh snapshot: no stale lock cache and no separate requests per SKU.
         variants = get_variant_sync_state(shopify_product_id)
         if not variants:
@@ -1204,7 +1230,7 @@ def update_shopify_product_prices_with_skus(shopify_product_id: str, aliexpress_
             if reset_increases and variant["price_increase"] != 0:
                 update["price_increase"] = "0.00"
                 update["increase_metafield_id"] = variant.get("increase_metafield_id")
-            final = (base + increase).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            final = (base + shared_increase + increase).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             if final < 0:
                 raise ValueError(f"Negative final price for variant {vid}")
             if Decimal(str(variant["price"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) != final:
@@ -2209,6 +2235,11 @@ def get_variant_price_increase_map(shopify_product_id: str) -> dict[int, float]:
 
 
 def save_variant_price_edits(shopify_product_id: str, edits: list) -> list:
+    with _product_price_lock(shopify_product_id):
+        return _save_variant_price_edits_locked(shopify_product_id, edits)
+
+
+def _save_variant_price_edits_locked(shopify_product_id: str, edits: list) -> list:
     """Save each final price and its persistent adjustment in the same mutation."""
     from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
     state = get_variant_sync_state(shopify_product_id)

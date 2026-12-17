@@ -180,28 +180,17 @@ def sync_product_price(product_id: int, db: Session) -> bool:
         print(f"[Sync] No SKUs for {product.aliexpress_id}")
         return False
 
-    # A price lock changes price_mode but must not disable a saved increase.
-    if product.price_increase:
-        for sku in new_skus:
-            current_price = sku.get("sale_price") or sku.get("price")
-            if current_price is not None:
-                new_price = float(current_price) + product.price_increase
-                sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
-                sku["sale_price"] = str(new_price)
-                sku["price"] = str(new_price)
-
-    new_skus = latest_data.get("skus", [])
-    if not new_skus:
-        print(f"[Sync] No SKUs for {product.aliexpress_id}")
-        return False
-
     shopify_updated = False
     inventory_updated = False
     if product.shopify_product_id:
         print(f"[Sync][DEBUG] Pushing price update to Shopify product {product.shopify_product_id}")
-        shopify_updated = update_shopify_product_prices_with_skus(
-            product.shopify_product_id, new_skus
-        )
+        from .shopify import product_price_lock
+        with product_price_lock(product.shopify_product_id):
+            db.refresh(product)
+            shopify_updated = update_shopify_product_prices_with_skus(
+                product.shopify_product_id, new_skus,
+                product_price_increase=product.price_increase or 0,
+            )
         from .shopify import update_shopify_product_inventory_with_skus
         print(f"[Sync][DEBUG] Pushing inventory update to Shopify product {product.shopify_product_id}")
         inventory_updated = update_shopify_product_inventory_with_skus(
@@ -980,7 +969,7 @@ def fetch_aliexpress_product(aliexpress_id: str, db: Session = Depends(get_db)):
 # main.py
 
 @app.post("/import/{aliexpress_id}")
-def import_to_shopify(aliexpress_id: str, db: Session = Depends(get_db)):
+def import_to_shopify(aliexpress_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
 
     # 1. Already in pending queue (just return status, don't block)
     existing_pending = db.query(PendingImport).filter(
@@ -999,7 +988,9 @@ def import_to_shopify(aliexpress_id: str, db: Session = Depends(get_db)):
 
     # 3. ALWAYS import to Shopify (no longer blocking on OOS)
     try:
-        product, created = import_aliexpress_product_to_shopify(raw_product, db)
+        product, created = import_aliexpress_product_to_shopify(
+            raw_product, db, background_tasks=background_tasks,
+        )
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -1340,28 +1331,24 @@ def sync_mapped_product_price(aliexpress_id: str, db: Session = Depends(get_db),
 
         from .shopify import update_shopify_product_prices_with_skus, update_shopify_product_inventory_with_skus
 
-        # Ordinary sync must preserve the selling-price rules saved by the user.
-        if not reset_increases and mapping.price_increase:
-            for sku in aliexpress_skus:
-                base = sku.get("sale_price") or sku.get("price")
-                if base is not None:
-                    sku.setdefault("_supplier_price", base)
-                    sku["sale_price"] = sku["price"] = str(float(base) + mapping.price_increase)
-        from .shopify import get_locked_variant_ids
+        from .shopify import get_locked_variant_ids, product_price_lock
         has_price_locks = bool(get_locked_variant_ids(mapping.shopify_product_id, "price"))
-        price_result = update_shopify_product_prices_with_skus(
-            mapping.shopify_product_id, aliexpress_skus,
-            reset_increases=reset_increases, prefer_sku_ids=True,
-        )
-        if price_result == "failed":
-            raise HTTPException(502, "Failed to update Shopify variant prices")
+        with product_price_lock(mapping.shopify_product_id):
+            db.refresh(mapping)
+            price_result = update_shopify_product_prices_with_skus(
+                mapping.shopify_product_id, aliexpress_skus,
+                reset_increases=reset_increases, prefer_sku_ids=True,
+                product_price_increase=mapping.price_increase or 0,
+            )
+            if price_result == "failed":
+                raise HTTPException(502, "Failed to update Shopify variant prices")
+
+            if reset_increases:
+                mapping.price_mode = "variant_manual" if has_price_locks else "auto"
+                mapping.price_increase = 0.0
+            db.commit()
 
         inventory_updated = update_shopify_product_inventory_with_skus(mapping.shopify_product_id, aliexpress_skus, prefer_sku_ids=True)
-
-        if reset_increases:
-            mapping.price_mode = "variant_manual" if has_price_locks else "auto"
-            mapping.price_increase = 0.0
-        db.commit()
 
         price_msg = ("Unlocked variant prices restored to AliExpress prices; saved increases cleared"
                      if reset_increases else "Prices synced; saved increases preserved")
@@ -1405,15 +1392,13 @@ def sync_all_mapped_products(background_tasks: BackgroundTasks, db: Session = De
                     if not skus:
                         print(f"[SyncMapped] No SKUs for {m.aliexpress_id}")
                         continue
-                    if m.price_increase:
-                        for sku in skus:
-                            price = sku.get("sale_price") or sku.get("price")
-                            if price is not None:
-                                adjusted = str(float(price) + m.price_increase)
-                                sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
-                                sku["sale_price"] = adjusted
-                                sku["price"] = adjusted
-                    result = update_shopify_product_prices_with_skus(m.shopify_product_id, skus, prefer_sku_ids=True)
+                    from .shopify import product_price_lock
+                    with product_price_lock(m.shopify_product_id):
+                        sub_db.refresh(m)
+                        result = update_shopify_product_prices_with_skus(
+                            m.shopify_product_id, skus, prefer_sku_ids=True,
+                            product_price_increase=m.price_increase or 0,
+                        )
                     print(f"[SyncMapped] Variant price result for {m.aliexpress_id}: {result}")
                 except Exception as e:
                     print(f"[SyncMapped] Error for {m.aliexpress_id}: {e}")
@@ -1502,14 +1487,13 @@ def sync_all_mapped_products_background():
                 skus = raw.get("skus", [])
                 if not skus:
                     continue
-                if m.price_increase:
-                    for sku in skus:
-                        price = sku.get("sale_price") or sku.get("price")
-                        if price:
-                            sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
-                            sku["sale_price"] = str(float(price) + m.price_increase)
-                            sku["price"] = str(float(price) + m.price_increase)
-                price_result = update_shopify_product_prices_with_skus(m.shopify_product_id, skus, prefer_sku_ids=True)
+                from .shopify import product_price_lock
+                with product_price_lock(m.shopify_product_id):
+                    db.refresh(m)
+                    price_result = update_shopify_product_prices_with_skus(
+                        m.shopify_product_id, skus, prefer_sku_ids=True,
+                        product_price_increase=m.price_increase or 0,
+                    )
                 update_shopify_product_inventory_with_skus(m.shopify_product_id, skus, prefer_sku_ids=True)
                 print(f"[Hourly] Price sync for {m.aliexpress_id}: {price_result} (mode={m.price_mode})")
             except Exception as e:
@@ -1564,30 +1548,25 @@ def manual_product_price_sync(product_id: int, db: Session = Depends(get_db), re
         if not new_skus:
             raise HTTPException(500, "No SKUs found in AliExpress product")
 
-        if not reset_increases and product.price_increase:
-            for sku in new_skus:
-                base = sku.get("sale_price") or sku.get("price")
-                if base is not None:
-                    sku.setdefault("_supplier_price", base)
-                    sku["sale_price"] = sku["price"] = str(float(base) + product.price_increase)
-        from .shopify import get_locked_variant_ids
+        from .shopify import get_locked_variant_ids, product_price_lock
         locked_variant_ids = get_locked_variant_ids(product.shopify_product_id, "price")
-        success = update_shopify_product_prices_with_skus(
-            product.shopify_product_id, new_skus, reset_increases=reset_increases
-        )
-        if success == "failed":
-            raise HTTPException(502, "Shopify variant price update failed")
+        with product_price_lock(product.shopify_product_id):
+            db.refresh(product)
+            success = update_shopify_product_prices_with_skus(
+                product.shopify_product_id, new_skus, reset_increases=reset_increases,
+                product_price_increase=product.price_increase or 0,
+            )
+            if success == "failed":
+                raise HTTPException(502, "Shopify variant price update failed")
 
-        # 3. Update local original price
-        original_price = latest_data.get("sale_price") or latest_data.get("original_price")
-        if original_price:
-            product.original_price = original_price
-
-        if reset_increases:
-            product.price_mode = "variant_manual" if locked_variant_ids else "auto"
-            product.price_increase = 0.0
-            product.custom_price = None
-        db.commit()
+            if reset_increases:
+                product.price_mode = "variant_manual" if locked_variant_ids else "auto"
+                product.price_increase = 0.0
+                product.custom_price = None
+            original_price = latest_data.get("sale_price") or latest_data.get("original_price")
+            if original_price:
+                product.original_price = original_price
+            db.commit()
 
         return {
             "message": (
@@ -1782,23 +1761,18 @@ def increase_mapping_price(mapping_id: int, payload: dict, db: Session = Depends
     if not skus:
         raise HTTPException(500, "No SKUs found in AliExpress product")
 
-    # Apply base + total_increase to each SKU, then push the full set to Shopify
-    for sku in skus:
-        base_price = sku.get("sale_price") or sku.get("price")
-        if base_price is not None:
-            new_price = float(base_price) + total_increase
-            sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
-            sku["sale_price"] = str(new_price)
-            sku["price"] = str(new_price)
+    from .shopify import product_price_lock, update_shopify_product_prices_with_skus
+    with product_price_lock(mapping.shopify_product_id):
+        success = update_shopify_product_prices_with_skus(
+            mapping.shopify_product_id, skus, prefer_sku_ids=True,
+            product_price_increase=total_increase,
+        )
+        if success not in ("updated", "unchanged"):
+            raise HTTPException(502, "Failed to update Shopify variant prices")
 
-    from .shopify import update_shopify_product_prices_with_skus
-    success = update_shopify_product_prices_with_skus(mapping.shopify_product_id, skus, prefer_sku_ids=True)
-    if success not in ("updated", "unchanged"):
-        raise HTTPException(502, "Failed to update Shopify variant prices")
-
-    mapping.price_mode = "increase"
-    mapping.price_increase = total_increase
-    db.commit()
+        mapping.price_mode = "increase"
+        mapping.price_increase = total_increase
+        db.commit()
 
     return {
         "message": f"Increased by ${increase_by:.2f} (total markup now ${total_increase:.2f} above AliExpress base)",
@@ -2064,26 +2038,21 @@ def increase_imported_product_price(product_id: int, payload: dict, db: Session 
     if not skus:
         raise HTTPException(500, "No SKUs found in AliExpress product")
 
-    for sku in skus:
-        base_price = sku.get("sale_price") or sku.get("price")
-        if base_price is not None:
-            new_price = float(base_price) + increase_by
-            sku.setdefault("_supplier_price", sku.get("sale_price") or sku.get("price"))
-            sku["sale_price"] = str(new_price)
-            sku["price"] = str(new_price)
+    from .shopify import product_price_lock
+    with product_price_lock(product.shopify_product_id):
+        success = update_shopify_product_prices_with_skus(
+            product.shopify_product_id, skus, product_price_increase=increase_by,
+        )
+        if success not in ("updated", "unchanged"):
+            raise HTTPException(502, "Failed to update Shopify variant prices")
 
-    success = update_shopify_product_prices_with_skus(product.shopify_product_id, skus)
-    if success not in ("updated", "unchanged"):
-        raise HTTPException(502, "Failed to update Shopify variant prices")
-
-    product.price_mode = "increase"
-    product.price_increase = increase_by
-    product.custom_price = None
-    original_price = latest_data.get("sale_price") or latest_data.get("original_price")
-    if original_price:
-        product.original_price = original_price
-
-    db.commit()
+        product.price_mode = "increase"
+        product.price_increase = increase_by
+        product.custom_price = None
+        original_price = latest_data.get("sale_price") or latest_data.get("original_price")
+        if original_price:
+            product.original_price = original_price
+        db.commit()
 
     return {
         "message": f"Price set to AliExpress base + ${increase_by:.2f} markup",
@@ -2346,10 +2315,19 @@ def reset_product_price_mode(product_id: int, db: Session = Depends(get_db)):
     product = db.query(ImportedProduct).filter(ImportedProduct.id == product_id).first()
     if not product:
         raise HTTPException(404, "Product not found")
-    product.price_mode = "auto"
-    product.price_increase = 0.0
-    product.custom_price = None
-    db.commit()
+    from .shopify import product_price_lock
+    if product.shopify_product_id:
+        with product_price_lock(product.shopify_product_id):
+            db.refresh(product)
+            product.price_mode = "auto"
+            product.price_increase = 0.0
+            product.custom_price = None
+            db.commit()
+    else:
+        product.price_mode = "auto"
+        product.price_increase = 0.0
+        product.custom_price = None
+        db.commit()
     # Trigger a sync to fetch latest AliExpress price
     sync_product_price(product_id, db)
     return {"message": "Price mode reset to auto", "price_mode": "auto"}
@@ -2372,18 +2350,26 @@ def reset_mapping_mode(mapping_id: int, db: Session = Depends(get_db)):
     mapping = db.query(ProductMapping).filter(ProductMapping.id == mapping_id).first()
     if not mapping:
         raise HTTPException(404, "Mapping not found")
-    mapping.price_mode = "auto"
-    mapping.price_increase = 0.0
-    db.commit()
+    from .shopify import product_price_lock
+    with product_price_lock(mapping.shopify_product_id):
+        db.refresh(mapping)
+        mapping.price_mode = "auto"
+        mapping.price_increase = 0.0
+        db.commit()
 
-    # Trigger an immediate price sync now that mode is auto again
     try:
         get_latest_token(db)
         raw = get_product(mapping.aliexpress_id, db)
         skus = raw.get("skus", [])
-        if skus:
-            update_shopify_product_prices_with_skus(mapping.shopify_product_id, skus, prefer_sku_ids=True)
+        with product_price_lock(mapping.shopify_product_id):
+            db.refresh(mapping)
+            if skus:
+                update_shopify_product_prices_with_skus(
+                    mapping.shopify_product_id, skus, prefer_sku_ids=True,
+                    product_price_increase=mapping.price_increase or 0,
+                )
     except Exception as e:
+        db.rollback()
         print(f"[ResetMode] Immediate sync after reset failed (non-fatal): {e}")
 
     return {"message": "Mapping reset to auto sync mode", "price_mode": "auto"}
@@ -2977,7 +2963,7 @@ def is_product_in_stock(product_data: dict) -> bool:
 #         return new_product, created
 
 
-def import_aliexpress_product_to_shopify(raw_product: dict, db: Session) -> tuple[ImportedProduct, bool]:
+def import_aliexpress_product_to_shopify(raw_product: dict, db: Session, *, background_tasks=None) -> tuple[ImportedProduct, bool]:
     """
     Creates Shopify product (if not already exists) and stores local record.
     Returns (ImportedProduct, created) where created is True if a new Shopify product was made.
@@ -3093,7 +3079,7 @@ def import_aliexpress_product_to_shopify(raw_product: dict, db: Session) -> tupl
             raise HTTPException(409, f"Product '{title}' already exists in Shopify (title match), but could not retrieve its ID. Please contact support.")
 
     # 4. Product not found in Shopify → create new
-    shopify_resp = create_shopify_product(raw_product)
+    shopify_resp = create_shopify_product(raw_product, background_tasks=background_tasks)
     shopify_product_new = shopify_resp.get("product", {})
     shopify_id = str(shopify_product_new.get("id"))
     shopify_status = shopify_product_new.get("status", "draft")
