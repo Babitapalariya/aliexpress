@@ -148,10 +148,6 @@ def sync_product_price(product_id: int, db: Session) -> bool:
 
     print(f"[Sync][DEBUG] Starting sync for {product.aliexpress_id} (mode={product.price_mode})")
 
-    if not _resume_variant_price_sync(product, db):
-        print(f"[Sync] Skipping manual product {product.aliexpress_id}")
-        return False
-
     try:
         latest_data = get_product(product.aliexpress_id, db)
         print(f"[Sync][DEBUG] Fetched AliExpress data for {product.aliexpress_id}, "
@@ -173,6 +169,16 @@ def sync_product_price(product_id: int, db: Session) -> bool:
                     db.commit()
             except Exception as e:
                 print(f"[Sync] Failed to zero stock for dead listing {product.aliexpress_id}: {e}")
+        return False
+
+    # Availability is independent of price locks/manual pricing. Recover stale
+    # flags before any Shopify operation (which can fail independently).
+    if product.is_dead_listing:
+        product.is_dead_listing = False
+        db.commit()
+
+    if not _resume_variant_price_sync(product, db):
+        print(f"[Sync] Skipping manual product {product.aliexpress_id}")
         return False
 
     new_skus = latest_data.get("skus", [])
@@ -1227,6 +1233,10 @@ def sync_mapping_inventory(mapping_id: int, db: Session = Depends(get_db)):
     if not skus:
         raise HTTPException(500, "No SKUs found in AliExpress product")
 
+    if not is_listing_dead(raw) and mapping.is_dead_listing:
+        mapping.is_dead_listing = False
+        db.commit()
+
     inventory_report = {}
     inventory_updated = update_shopify_product_inventory_with_skus(mapping.shopify_product_id, skus, strict=True, report=inventory_report, prefer_sku_ids=True)
 
@@ -1465,8 +1475,6 @@ def sync_all_mapped_products_background():
         mappings = db.query(ProductMapping).filter(ProductMapping.track_price == True).all()
         for m in mappings:
             try:
-                if not _resume_variant_price_sync(m, db):
-                    continue
                 raw = get_product(m.aliexpress_id, db)
 
                 # NEW: dead listing check
@@ -1483,6 +1491,9 @@ def sync_all_mapped_products_background():
                 if m.is_dead_listing:
                     m.is_dead_listing = False
                     db.commit()
+
+                if not _resume_variant_price_sync(m, db):
+                    continue
 
                 skus = raw.get("skus", [])
                 if not skus:
@@ -1547,6 +1558,10 @@ def manual_product_price_sync(product_id: int, db: Session = Depends(get_db), re
         new_skus = latest_data.get("skus", [])
         if not new_skus:
             raise HTTPException(500, "No SKUs found in AliExpress product")
+
+        if not is_listing_dead(latest_data) and product.is_dead_listing:
+            product.is_dead_listing = False
+            db.commit()
 
         from .shopify import get_locked_variant_ids, product_price_lock
         locked_variant_ids = get_locked_variant_ids(product.shopify_product_id, "price")
@@ -3703,6 +3718,10 @@ def sync_product_inventory(product_id: int, db: Session = Depends(get_db)):
     if not skus:
         raise HTTPException(500, "No SKUs found in AliExpress product")
  
+    if not is_listing_dead(raw) and product.is_dead_listing:
+        product.is_dead_listing = False
+        db.commit()
+
     inventory_report = {}
     inventory_updated = update_shopify_product_inventory_with_skus(product.shopify_product_id, skus, strict=True, report=inventory_report)
  
@@ -3898,21 +3917,9 @@ def backfill_vendor(
     }
 
 def is_listing_dead(raw_product: dict) -> bool:
-    """
-    A listing is dead/delisted when AliExpress returns the product
-    but with no usable price data. This happens when a supplier
-    relists under a new product ID — the old ID still resolves
-    but returns null prices.
-    """
-    sale_price     = raw_product.get("sale_price")
-    original_price = raw_product.get("original_price")
-    skus           = raw_product.get("skus") or []
- 
-    if sale_price is None and original_price is None:
-        sku_prices = [s.get("sale_price") or s.get("price") for s in skus]
-        if not any(sku_prices):
-            return True
-    return False
+    """Return confirmed availability; inconclusive responses must not change it."""
+    from .listing_status import is_listing_dead as classify_listing
+    return classify_listing(raw_product)
 
 
 # ─────────────────────────────────────────────

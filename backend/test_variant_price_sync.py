@@ -5,6 +5,7 @@ import copy
 import io
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -84,13 +85,37 @@ class VariantPriceSyncTests(unittest.TestCase):
     def prices(self):
         return [float(node["price"]) for node in self.nodes]
 
-    def sync(self):
-        return shopify.update_shopify_product_prices_with_skus("123", self.skus)
+    def sync(self, **kwargs):
+        return shopify.update_shopify_product_prices_with_skus("123", self.skus, **kwargs)
+
+    def test_product_and_variant_adjustments_use_supplier_base_once(self):
+        adjustments = [2, -2, 0, 0.35]
+        for variant_id, adjustment in enumerate(adjustments, 1):
+            self.increase(variant_id, adjustment)
+        for sku in self.skus:
+            sku["sale_price"] = "10.105"
+        original_skus = copy.deepcopy(self.skus)
+
+        self.assertEqual(self.sync(product_price_increase="5.00"), "updated")
+        self.assertEqual(self.prices(), [17.11, 13.11, 15.11, 15.46])
+        self.assertEqual(self.skus, original_skus)
+
+        for sku in self.skus:
+            sku["sale_price"] = "12.34"
+        self.assertEqual(self.sync(product_price_increase="5.00"), "updated")
+        self.assertEqual(self.prices(), [19.34, 15.34, 17.34, 17.69])
+
+        for sku in self.skus:
+            sku["sale_price"] = "8.00"
+        self.assertEqual(self.sync(product_price_increase="5.00"), "updated")
+        self.assertEqual(self.prices(), [15, 11, 13, 13.35])
+        self.assertEqual(self.sync(product_price_increase="5.00"), "unchanged")
+        self.assertEqual([float(n["increase"]["value"]) for n in self.nodes], adjustments)
 
     def test_edit_save_mixed_locks_and_scheduled_supplier_updates(self):
         product = SimpleNamespace(id=1, shopify_product_id="123", price_mode="auto",
                                   price_increase=0, custom_price=None, track_price=True,
-                                  aliexpress_id="ae-product", original_price="10")
+                                  aliexpress_id="ae-product", original_price="10", is_dead_listing=False)
         db = Mock()
         db.query.return_value.filter.return_value.first.return_value = product
         namespace = {"ImportedProduct": ImportedProduct, "HTTPException": HTTPException,
@@ -168,6 +193,57 @@ class VariantPriceSyncTests(unittest.TestCase):
         self.sync()
         self.assertEqual(self.prices()[0], 5)
         self.assertEqual(float(shopify.get_variant_sync_state("123")[1]["price_increase"]), -3)
+
+    def test_concurrent_edit_waits_for_supplier_sync_snapshot(self):
+        self.increase(1, 2)
+        for sku in self.skus:
+            if sku["sku_id"] == "ae-1":
+                sku["sale_price"] = "14"
+
+        sync_started_write = threading.Event()
+        allow_sync_write = threading.Event()
+        edit_finished = threading.Event()
+        errors = []
+        original_update = self.update
+
+        def delayed_update(product_id, updates):
+            if not sync_started_write.is_set():
+                sync_started_write.set()
+                if not allow_sync_write.wait(2):
+                    raise TimeoutError("sync write was not released")
+            return original_update(product_id, updates)
+
+        self.bulk.side_effect = delayed_update
+
+        def run_sync():
+            try:
+                self.sync()
+            except Exception as exc:
+                errors.append(exc)
+
+        def run_edit():
+            try:
+                shopify.save_variant_price_edits("123", [{"variant_id": 1, "price": "20.00"}])
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                edit_finished.set()
+
+        sync_thread = threading.Thread(target=run_sync)
+        edit_thread = threading.Thread(target=run_edit)
+        sync_thread.start()
+        self.assertTrue(sync_started_write.wait(2))
+        edit_thread.start()
+        self.assertFalse(edit_finished.wait(0.05))
+        allow_sync_write.set()
+        sync_thread.join(2)
+        edit_thread.join(2)
+
+        self.assertFalse(sync_thread.is_alive())
+        self.assertFalse(edit_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.prices()[0], 20)
+        self.assertEqual(float(self.nodes[0]["increase"]["value"]), 6)
 
     def controller_fixture(self):
         supplier = [
@@ -284,13 +360,11 @@ class VariantPriceSyncTests(unittest.TestCase):
                      "inventory_item_id": i, "inventory_quantity": 0}
                     for i, node in enumerate(self.nodes, 1)]
         variants.insert(0, {"id": 7, "option1": "Unknown", "inventory_item_id": 7, "inventory_quantity": 5})
-        product, locations, metadata = Mock(), Mock(), Mock(status_code=200)
+        product, locations = Mock(), Mock()
         product.json.return_value = {"product": {"variants": variants}}
         locations.json.return_value = {"locations": [{"id": 99}]}
-        metadata.json.return_value = {"metafields": [{"value": "old"}]}
         with patch.object(shopify, "_h", return_value={}), \
-             patch.object(shopify.requests, "get", side_effect=[product, locations]), \
-             patch.object(shopify, "_shopify_request", return_value=metadata), \
+             patch.object(shopify, "_shopify_request", side_effect=[product, locations]), \
              patch.object(shopify, "get_locked_variant_ids", return_value={3}), \
              patch.object(shopify.requests, "post", return_value=Mock()) as write:
             self.assertTrue(shopify.update_shopify_product_inventory_with_skus("123", self.skus))
@@ -508,6 +582,21 @@ class VariantPriceSyncTests(unittest.TestCase):
         self.assertEqual(mapping.price_mode, "auto")
         self.assertEqual(self.sync(), "unchanged")
         self.assertEqual(shopify.get_variant_sync_state("123")[1]["supplier_history"]["price"], "12.00")
+
+    def test_reset_mapping_mode_clears_adjustment_even_when_supplier_fetch_fails(self):
+        mapping, db, ns = self.mapping_context("increase", 4)
+        load_main_functions(ns, "reset_mapping_mode")
+        ns["reset_mapping_mode"](1, db)
+        self.assertEqual(mapping.price_mode, "auto")
+        self.assertEqual(mapping.price_increase, 0)
+        self.assertEqual(self.prices(), [12, 12, 12, 12])
+
+        mapping.price_mode = "increase"
+        mapping.price_increase = 7
+        ns["get_latest_token"].side_effect = RuntimeError("supplier unavailable")
+        ns["reset_mapping_mode"](1, db)
+        self.assertEqual(mapping.price_mode, "auto")
+        self.assertEqual(mapping.price_increase, 0)
 
     def test_mapping_failed_manual_reset_keeps_mode_and_increase(self):
         mapping, db, ns = self.mapping_context("variant_increase", 4)

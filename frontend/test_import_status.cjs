@@ -7,6 +7,7 @@ function setup(fetch) {
   const context = vm.createContext({API:'/api', encodeURIComponent,
     fp: {'123': {status:'ready'}}, fetch, drawCard() {}, showToast() {}, loadStats() {}, updatePendingBadge() {}});
   vm.runInContext(code, context);
+  vm.runInContext(html.slice(html.indexOf("  function optionLimitWarning("), html.indexOf("  function drawCard(")), context);
   return context;
 }
 const response = (status, data) => ({status, ok:status === 200, json:async()=>data});
@@ -24,7 +25,7 @@ const response = (status, data) => ({status, ok:status === 200, json:async()=>da
 
   for (const [rows, expected] of [
     [[{source:'imported', aliexpress_id:'123', shopify_product_id:'456'}], 'ok'],
-    [[{source:'mapping', aliexpress_id:'123', shopify_product_id:'456'}], 'skip'],
+    [[{source:'mapping', aliexpress_id:'123', shopify_product_id:'456'}], 'ok'],
     [[{source:'imported', aliexpress_id:'1234', shopify_product_id:'456'}], 'skip'],
     [[{source:'imported', aliexpress_id:'123', shopify_product_id:null}], 'skip'],
     [[], 'skip'],
@@ -32,7 +33,7 @@ const response = (status, data) => ({status, ok:status === 200, json:async()=>da
     const retry = setup(async url => url.includes('/lookup?') ? response(200, {results:rows}) : response(409, {detail:'Product already imported to Shopify'}));
     await retry.importOne('123');
     assert.equal(retry.fp['123'].status, expected);
-    if (expected === 'ok') assert.equal(retry.fp['123'].sid, '456');
+    if (expected === 'ok') { assert.equal(retry.fp['123'].sid, '456'); assert.equal(retry.fp['123'].alreadyExists, true); }
     else assert.equal(retry.fp['123'].err, 'Product already imported to Shopify');
   }
   const unavailable = setup(async url => url.includes('/lookup?') ? response(503,{}) : response(409,{detail:'Product already imported to Shopify'}));
@@ -45,5 +46,24 @@ const response = (status, data) => ({status, ok:status === 200, json:async()=>da
   });
   await conflict.importOne('123');
   assert.equal(conflict.fp['123'].err, 'Supplier link conflict');
+  for (const message of ['Linked to existing Shopify product', 'Existing product']) {
+    const linked = setup(async () => response(200, {status:'imported', created:false,
+      message, shopify_product:{id:'456'}, queued_for_inventory_sync:true}));
+    await linked.importOne('123');
+    assert.equal(linked.fp['123'].alreadyExists, true);
+    assert.equal(linked.fp['123'].sid, '456');
+    assert.equal(linked.fp['123'].status, 'ok');
+  }
+  const card = {innerHTML:''};
+  const render = vm.createContext({API:'/api', fp:{'123':{status:'ok', alreadyExists:true, sid:'456', data:{}}},
+    document:{getElementById:()=>card}, optionLimitWarning:()=>'', escapeHtml:s=>s});
+  vm.runInContext(html.slice(html.indexOf('  function drawCard('), html.indexOf('  async function importOne(')), render);
+  render.drawCard('123');
+  assert.match(card.innerHTML, /Already in Shopify/);
+  assert.match(card.innerHTML, /shopify\/products\/456\/open/);
+  render.fp['123'].alreadyExists = false;
+  render.drawCard('123');
+  assert.match(card.innerHTML, /Imported!/);
+  assert.doesNotMatch(card.innerHTML, /Already in Shopify/);
   console.log('Import statuses: duplicate clicks, completed retries, real conflicts and lookup failures passed.');
 })().catch(error => {console.error(error); process.exitCode=1;});
